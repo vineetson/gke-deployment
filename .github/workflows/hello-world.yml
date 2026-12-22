@@ -1,0 +1,115 @@
+name: Hello World Workload
+
+on:
+  pull_request:
+    paths:
+      - 'gke-hello-world/app/**'
+      - '.github/workflows/hello-world.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'gke-hello-world/app/**'
+      - '.github/workflows/hello-world.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Smoke-test the Python app
+        working-directory: gke-hello-world/app
+        run: |
+          APP_VERSION="$GITHUB_SHA" PORT=8080 python3 main.py &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+
+          curl --fail --silent --show-error --retry 5 --retry-connrefused http://localhost:8080/healthz
+          curl --fail --silent --show-error http://localhost:8080/ | grep -F 'Hello from GKE!'
+          test "$(curl --fail --silent --show-error http://localhost:8080/version)" = "$GITHUB_SHA"
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: terraform-gke-infrastructure
+      cancel-in-progress: false
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_REGION: ${{ vars.GCP_REGION }}
+      GCP_ZONE: ${{ vars.GCP_ZONE }}
+      GKE_CLUSTER: gke-hello-dev
+      GAR_REPOSITORY: gke-hello-repo
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: |
+          : "${GCP_PROJECT_ID:?Set the GCP_PROJECT_ID repository variable}"
+          : "${GCP_REGION:?Set the GCP_REGION repository variable}"
+          : "${GCP_ZONE:?Set the GCP_ZONE repository variable}"
+          registry="${GCP_REGION}-docker.pkg.dev"
+          image="${registry}/${GCP_PROJECT_ID}/${GAR_REPOSITORY}/hello-world"
+          tag="${image}:${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker build --build-arg "APP_VERSION=$GITHUB_SHA" --tag "$tag" gke-hello-world/app
+          {
+            printf 'REGISTRY_HOST=%s\n' "$registry"
+            printf 'IMAGE_REPOSITORY=%s\n' "$image"
+            printf 'IMAGE_TAG=%s\n' "$tag"
+          } >> "$GITHUB_ENV"
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Set up Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          install_components: kubectl,gke-gcloud-auth-plugin
+
+      - name: Publish image
+        run: |
+          gcloud --quiet auth configure-docker "$REGISTRY_HOST"
+          push_output="$(docker push "$IMAGE_TAG")"
+          printf '%s\n' "$push_output"
+          digest="$(awk '$2 == "digest:" {print $3}' <<< "$push_output")"
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo 'Could not determine the published image digest.'
+            exit 1
+          fi
+          printf 'DEPLOY_IMAGE=%s@%s\n' "$IMAGE_REPOSITORY" "$digest" >> "$GITHUB_ENV"
+
+      - name: Roll out to GKE
+        run: |
+          gcloud container clusters get-credentials "$GKE_CLUSTER" \
+            --zone="$GCP_ZONE" --project="$GCP_PROJECT_ID"
+
+          previous_image="$(kubectl -n default get deployment hello-world \
+            -o 'jsonpath={.spec.template.spec.containers[?(@.name=="hello-world")].image}')"
+          : "${previous_image:?The hello-world container was not found}"
+
+          kubectl -n default set image deployment/hello-world "hello-world=$DEPLOY_IMAGE"
+          if ! kubectl -n default rollout status deployment/hello-world --timeout=5m; then
+            echo 'Rollout failed. Restoring the previous image.'
+            kubectl -n default set image deployment/hello-world "hello-world=$previous_image"
+            kubectl -n default rollout status deployment/hello-world --timeout=5m
+            exit 1
+          fi
+
+          kubectl -n default get deployment hello-world
+          printf 'Deployed image: %s\n' "$DEPLOY_IMAGE"

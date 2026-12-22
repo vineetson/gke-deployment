@@ -270,26 +270,23 @@ curl --fail --show-error "https://$HOST/"
 
 Compare the hostname's DNS address with `lb_ip_address` in the workflow output. Certificate provisioning can take up to 60 minutes after DNS and load balancer changes propagate. Once the certificate and its domain are `ACTIVE`, the HTTPS request should return the hello-world response. [Managed certificate troubleshooting](https://docs.cloud.google.com/load-balancing/docs/ssl-certificates/troubleshooting)
 
-### Optional: deploy the included Python image
+### Deploy a new version of the Python workload
 
-From the repository root after the first apply, build and push the image. Your Cloud Shell identity needs Artifact Registry Writer access to the repository. Pick a new tag for each build.
+After the first infrastructure apply, use **Actions → Hello World Workload → Run workflow** on `master`. Changes to `gke-hello-world/app/` on `master` also trigger a release. Pull requests run app smoke tests without Google Cloud access.
+
+The [workload workflow](.github/workflows/hello-world.yml) builds the image, uses the existing WIF configuration to push it to Artifact Registry, and updates `default/hello-world` by image digest. It waits for Kubernetes to finish the rollout and restores the previous image if the rollout fails. Terraform uses `app_image` to seed new Deployments and ignores changes to the running container image. Infrastructure and workload jobs share a concurrency group.
+
+The workflow targets the default `gke-hello-dev` cluster and `gke-hello-repo` Artifact Registry repository. If you change the Terraform naming inputs, update `GKE_CLUSTER` and `GAR_REPOSITORY` in the workload workflow to match. The demo shares the existing deployment service account with infrastructure CI.
 
 ```bash
-REGISTRY_HOST="${REGION}-docker.pkg.dev"
-IMAGE="$REGISTRY_HOST/$PROJECT_ID/${NAME}-repo/hello-world:v1"
+gh workflow run hello-world.yml --repo "$REPO" --ref "$BRANCH"
+gh run list --repo "$REPO" --workflow hello-world.yml --limit 5
 
-gcloud auth configure-docker "$REGISTRY_HOST"
-docker build -t "$IMAGE" gke-hello-world/app
-docker push "$IMAGE"
-
-gh variable set APP_IMAGE --repo "$REPO" --body "$IMAGE"
+curl --fail --show-error "https://$HOST/"
+curl --fail --show-error "https://$HOST/version"
 ```
 
-To use the image, add the following entry to the workflow's top-level `env` block, commit and push that change to `master`, then run **plan** and **apply** as above. Set `APP_IMAGE` before running the modified workflow. The Terraform default image is used if you leave the optional mapping out.
-
-```yaml
-  TF_VAR_app_image: ${{ vars.APP_IMAGE }}
-```
+The `/version` response is the Git commit SHA that built the deployed image. The `/healthz` route returns `ok`.
 
 ## 7. Recover from a failed run
 

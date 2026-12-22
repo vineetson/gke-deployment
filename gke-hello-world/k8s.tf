@@ -58,6 +58,11 @@ resource "kubernetes_deployment_v1" "hello" {
   }
 
   depends_on = [google_container_node_pool.primary]
+
+  lifecycle {
+    # The workload workflow updates the image after Terraform creates the Deployment.
+    ignore_changes = [spec[0].template[0].spec[0].container[0].image]
+  }
 }
 
 # ClusterIP Service. The cloud.google.com/neg annotation makes GKE create a
