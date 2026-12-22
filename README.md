@@ -55,6 +55,39 @@ flowchart LR
 
 Terraform owns the workload definition, including replica count, port, probes, and Service. The app pipeline owns the container image on an existing Deployment. The `ignore_changes` rule keeps a later Terraform apply from reverting the release. If infrastructure is rebuilt, the new Deployment starts with the seed image, and you run the app pipeline again. [Terraform workload definition](gke-hello-world/k8s.tf)
 
+### How GitHub authenticates to Google Cloud without a key
+
+A GitHub-hosted runner needs permission to change Google Cloud resources for the duration of a deployment. Workload Identity Federation (WIF) makes that permission depend on the identity of the running job. GitHub proves where the job came from, Google Cloud checks that proof, and the job receives short-lived credentials for a Google Cloud service account. There is no service account private key to generate, upload to GitHub Secrets, or rotate. [Google Cloud guide to WIF for deployment pipelines](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines)
+
+```mermaid
+sequenceDiagram
+    participant Job as GitHub Actions runner
+    participant GitHub as GitHub OIDC issuer
+    participant STS as Google Security Token Service
+    participant IAM as Google IAM Credentials API
+    participant API as Google Cloud APIs
+
+    Job->>GitHub: Request a GitHub ID token for the WIF provider
+    GitHub-->>Job: Signed token with repository, repository ID, and ref
+    Job->>STS: Exchange the GitHub ID token
+    Note over STS: Verify issuer, audience, and provider condition
+    STS-->>Job: Federated Google credential
+    Job->>IAM: Request a deployment service account access token
+    Note over IAM: Check Workload Identity User on the service account
+    IAM-->>Job: Short-lived service account access token
+    Job->>API: Call Google Cloud as the deployment service account
+    Note over API: Check the service account's roles on the target resource
+```
+
+1. **GitHub proves the job's identity.** The workflow grants `id-token: write`, which allows the job to request a signed OpenID Connect (OIDC) ID token from `https://token.actions.githubusercontent.com`. The token has claims such as `repository`, `repository_id`, and `ref`. Its audience identifies the Google WIF provider it is meant for. The app pull-request test has no `id-token: write`; the app deploy job requests it only for authorized branch runs. [App workflow](.github/workflows/hello-world.yml) · [Terraform workflow](.github/workflows/terraform.yml)
+2. **Google establishes trust.** The workload identity pool groups the external identities. Its OIDC provider trusts GitHub's issuer, maps GitHub claims to Google attributes, and checks that the repository name, numeric repository ID, and `refs/heads/master` match the bootstrap configuration. Google's Security Token Service (STS) validates the token and exchanges it for a federated credential when those checks pass. [Provider setup commands](#configure-github-oidc-federation)
+3. **Google authorizes impersonation.** The `roles/iam.workloadIdentityUser` binding is on the deployment service account. Its member is a `principalSet` scoped to the mapped repository attribute in the pool. That grant lets the accepted GitHub identity request a short-lived access token as `github-actions-terraform`. The service account's own IAM roles determine what the token can do, such as read and write Terraform state, publish an image, or manage GKE. [WIF and service account impersonation](https://docs.cloud.google.com/iam/docs/workload-identity-federation)
+4. **The workflow uses automatic credentials.** After checkout, `google-github-actions/auth` uses `WIF_PROVIDER` to find the provider and `GCP_SERVICE_ACCOUNT` to select the account to impersonate. These repository variables are resource identifiers. The action makes a temporary external-account credential configuration available to subsequent steps. Terraform and `gcloud` use it to obtain Google credentials when needed. Keep the generated `gha-creds-*.json` files out of commits and build artifacts. [GitHub Actions auth configuration](https://github.com/google-github-actions/auth)
+
+The deploy account handles actions from GitHub. The `gke-hello-nodes` account is attached to the node pool and lets GKE nodes pull the published image. The runner's `roles/iam.serviceAccountUser` grant on that node account allows Terraform to attach it to the node pool. `roles/iam.workloadIdentityUser` is a separate grant on the deploy account for GitHub impersonation. [Node identity setup](#create-the-node-identity)
+
+To verify the integration, run a Terraform `plan` from `master`. **Verify GCP authentication** requests a Google access token without printing it. A provider condition error points to the repository or branch trust. An impersonation error points to the service account's WIF binding. If token acquisition succeeds but GCS init or a deployment operation fails with `403`, check the deployment account's roles on the specific resource. [Troubleshoot GitHub OIDC](#wif-rejects-the-github-token)
+
 ### How a browser request reaches a Pod
 
 ```mermaid
@@ -305,6 +338,8 @@ The backend prefix is `gke-hello-world/state`. Use a separate bucket or prefix f
 ### Configure GitHub OIDC federation
 
 The pool and provider trust GitHub OIDC tokens from your repository's `master` branch. The repository ID check also protects against reuse of a repository name. Run this after creating the GitHub repository so `gh api` can read its ID. [Google Cloud WIF setup guide](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines)
+
+See [the keyless authentication flow](#how-github-authenticates-to-google-cloud-without-a-key) for how the provider condition and the service account binding are evaluated during a run.
 
 ```bash
 REPO_ID="$(gh api "repos/$REPO" --jq '.id')"
