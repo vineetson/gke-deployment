@@ -1,22 +1,8 @@
-# Dedicated least-privilege service account for the nodes
+# Dedicated node service account provisioned by a project administrator.
 
-resource "google_service_account" "nodes" {
-  project      = var.gcp_project_id
-  account_id   = "${var.name}-nodes"
-  display_name = "GKE nodes for ${var.name}"
-}
-
-resource "google_project_iam_member" "nodes" {
-  for_each = toset([
-    "roles/logging.logWriter",
-    "roles/monitoring.metricWriter",
-    "roles/monitoring.viewer",
-    "roles/stackdriver.resourceMetadata.writer",
-    "roles/artifactregistry.reader",
-  ])
-  project = var.gcp_project_id
-  role    = each.value
-  member  = "serviceAccount:${google_service_account.nodes.email}"
+data "google_service_account" "nodes" {
+  project    = var.gcp_project_id
+  account_id = "${var.name}-nodes"
 }
 
 # Zonal, VPC-native cluster (VPC-native is required for container-native load balancing / NEGs)
@@ -72,7 +58,7 @@ resource "google_container_node_pool" "primary" {
 
   node_config {
     machine_type    = var.node_machine_type
-    service_account = google_service_account.nodes.email
+    service_account = data.google_service_account.nodes.email
     oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
 
     # Used by the LB health-check firewall rule in the gke-lb module
