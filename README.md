@@ -405,7 +405,7 @@ After a failed apply, run **plan** again with the same backend and repository va
 | --- | --- |
 | **Run workflow** is missing | Enable Actions and check that the YAML file, including `workflow_dispatch`, is committed on the default branch. |
 | No app release after a push | Check the branch and path filters. A feature branch push needs an open pull request for CI. A release needs a matching change on `master` or a manual run. |
-| Smoke test fails after changing a response | The `/version` assertion in `hello-world.yml` expects exactly the bare SHA. If you add a `Version: ` prefix in `main.py`, update the expected string in the same pull request. The deploy job is skipped when the test fails. |
+| Smoke test fails after changing a response | The `/version` assertion in `hello-world.yml` expects `Version: <commit SHA>`. If you change the response format in `main.py`, update the assertion in the same pull request. The deploy job is skipped when the test fails. |
 | Artifact Registry push fails | Check the project, region, repository name, and the deployment identity's Artifact Registry access. Run infrastructure apply first if the repository is missing. |
 | GKE credentials, connection, or `kubectl` fails | Check the cluster name and zone, the runner's network access to the GKE control plane, and the deployment identity's Kubernetes permissions. |
 | Rollout times out or Pods show `ImagePullBackOff` | Inspect the Pod events for image pull permissions, confirm the digest exists in Artifact Registry, and check readiness and application logs. The runner publishes the image, while the node service account pulls it. |

@@ -31,7 +31,7 @@ jobs:
 
           curl --fail --silent --show-error --retry 5 --retry-connrefused http://localhost:8080/healthz
           curl --fail --silent --show-error http://localhost:8080/ | grep -F 'Hello from GKE!'
-          test "$(curl --fail --silent --show-error http://localhost:8080/version)" = "$GITHUB_SHA"
+          test "$(curl --fail --silent --show-error http://localhost:8080/version)" = "Version: $GITHUB_SHA"
 
   deploy:
     needs: test
