@@ -6,6 +6,27 @@ This walkthrough starts with a Google Cloud project and a copy of this repositor
 Browser → HTTPS load balancer → zonal network endpoint group (NEG) → GKE Pods
 ```
 
+**Deployment order**
+
+1. [Bootstrap Google Cloud](#3-bootstrap-google-cloud) and [set the GitHub variables](#4-set-github-repository-variables).
+2. [Plan and apply the infrastructure](#5-plan-review-and-apply). The first apply also creates the `hello-world` Deployment with Google's sample image.
+3. [Release the Python app](#release-the-python-app). Its pipeline builds and deploys your image to the existing Deployment.
+4. [Verify the release](#check-what-is-running) and [tear down the demo](#8-tear-down-the-demo) when you finish.
+
+### Where to make changes
+
+| What you want to change | Start here |
+| --- | --- |
+| Python response or HTTP routes | [`gke-hello-world/app/main.py`](gke-hello-world/app/main.py) |
+| Python runtime, container entrypoint, or build arguments | [`gke-hello-world/app/Dockerfile`](gke-hello-world/app/Dockerfile) |
+| Deployment replicas, probes, container port, or Service | [`gke-hello-world/k8s.tf`](gke-hello-world/k8s.tf) |
+| Node pool, VPC, or Artifact Registry | [`gke.tf`](gke-hello-world/gke.tf), [`network.tf`](gke-hello-world/network.tf), and [`artifact_registry.tf`](gke-hello-world/artifact_registry.tf) |
+| HTTPS load balancer, Cloud Endpoints, or managed TLS | [`gke-lb/`](gke-lb/) |
+| Infrastructure CI/CD or remote state | [`terraform.yml`](.github/workflows/terraform.yml) and [`backend.tf`](gke-hello-world/backend.tf) |
+| App CI/CD | [`hello-world.yml`](.github/workflows/hello-world.yml) |
+
+Both workflows live alongside the source, so reviewers can see changes to the app, infrastructure, and release process in one place. Terraform owns the Deployment, Service, probes, and scaling settings. App CI/CD owns the running container image after the first release. The current cluster uses private nodes and a public, authenticated control-plane endpoint that GitHub-hosted runners can reach.
+
 ## 1. Prerequisites
 
 - A Google Cloud project with billing enabled and an account that can enable APIs, administer project IAM, manage service accounts and WIF, and create a Cloud Storage bucket. If you are using a managed project, ask its administrator to run the bootstrap steps.
@@ -62,7 +83,8 @@ else
   git switch -c master
 fi
 git status --short
-gh repo create "$REPO" --private --source=. --remote=deployment --push
+git remote rename origin template
+gh repo create "$REPO" --private --source=. --remote=origin --push
 gh repo edit "$REPO" --default-branch master
 ```
 
@@ -224,6 +246,15 @@ gh variable list --repo "$REPO"
 
 The workflow maps these to Terraform's `gcp_project_id`, `region`, and `zone` inputs and initializes the remote backend using `TF_STATE_BUCKET`. `TF_VAR_gcp_project_id` is the exact Terraform environment variable name. The workflow's `id-token: write` permission allows GitHub to request the OIDC token.
 
+| GitHub variable | Expected value | Used by |
+| --- | --- | --- |
+| `GCP_PROJECT_ID` | Google Cloud project ID | Both workflows |
+| `GCP_REGION` | Region for the network and Artifact Registry | Both workflows |
+| `GCP_ZONE` | GKE zone within that region | Both workflows |
+| `GCP_SERVICE_ACCOUNT` | GitHub deployment service account email | Both workflows |
+| `WIF_PROVIDER` | Full WIF provider resource name, with the numeric project number | Both workflows |
+| `TF_STATE_BUCKET` | State bucket name without `gs://` | Terraform workflow |
+
 ## 5. Plan, review, and apply
 
 1. In GitHub, open **Actions → Terraform GKE Infrastructure → Run workflow**. Select `master` and `plan`, then open the new run. From Cloud Shell, the equivalent is shown below.
@@ -270,27 +301,128 @@ curl --fail --show-error "https://$HOST/"
 
 Compare the hostname's DNS address with `lb_ip_address` in the workflow output. Certificate provisioning can take up to 60 minutes after DNS and load balancer changes propagate. Once the certificate and its domain are `ACTIVE`, the HTTPS request should return the hello-world response. [Managed certificate troubleshooting](https://docs.cloud.google.com/load-balancing/docs/ssl-certificates/troubleshooting)
 
-### Deploy a new version of the Python workload
+### Release the Python app
 
-After the first infrastructure apply, use **Actions → Hello World Workload → Run workflow** on `master`. Changes to `gke-hello-world/app/` on `master` also trigger a release. Pull requests run app smoke tests without Google Cloud access.
-
-The [workload workflow](.github/workflows/hello-world.yml) builds the image, uses the existing WIF configuration to push it to Artifact Registry, and updates `default/hello-world` by image digest. It waits for Kubernetes to finish the rollout and restores the previous image if the rollout fails. Terraform uses `app_image` to seed new Deployments and ignores changes to the running container image. Infrastructure and workload jobs share a concurrency group.
-
-The workflow targets the default `gke-hello-dev` cluster and `gke-hello-repo` Artifact Registry repository. If you change the Terraform naming inputs, update `GKE_CLUSTER` and `GAR_REPOSITORY` in the workload workflow to match. The demo shares the existing deployment service account with infrastructure CI.
+After the first infrastructure apply succeeds, use **Actions → Hello World Workload → Run workflow** on `master` to publish the included Python app. The CLI equivalent below starts the release. Find the resulting run ID, then wait for both the `test` and `deploy` jobs to succeed. A workflow started before the infrastructure was ready can fail because the registry or Deployment doesn't exist yet. Start a fresh run once both are ready.
 
 ```bash
 gh workflow run hello-world.yml --repo "$REPO" --ref "$BRANCH"
 gh run list --repo "$REPO" --workflow hello-world.yml --limit 5
+```
 
+Use the run ID shown in the list in place of `RUN_ID`.
+
+```bash
+gh run watch RUN_ID --repo "$REPO" --exit-status
+```
+
+The workload workflow targets the default `gke-hello-dev` cluster, `gke-hello-repo` Artifact Registry repository, and `default/hello-world` Deployment. If you change the Terraform naming inputs, update the workflow's `GKE_CLUSTER` and `GAR_REPOSITORY` values to match. The node account pulls the image with Artifact Registry Reader. The demo's app and infrastructure workflows share the WIF deployment service account.
+
+### Make and release your first app change
+
+1. From the repository root, update `master` and start a feature branch. Open [`main.py`](gke-hello-world/app/main.py) and change the `Served by pod:` text to `Running on pod:`. The smoke test checks the greeting, health endpoint, and release version. Update that test in [`hello-world.yml`](.github/workflows/hello-world.yml) if you change one of those expectations.
+
+   ```bash
+   git switch master
+   git pull --ff-only
+   git switch -c update-hello-world
+   ```
+
+2. Try the app locally from the repository root. Run the first command in one Cloud Shell terminal and the three `curl` commands in a second terminal. Stop Python with `Ctrl+C` when done. The container and GKE workload use port `8080`.
+
+   ```bash
+   APP_VERSION=local PORT=8080 python3 gke-hello-world/app/main.py
+   ```
+
+   ```bash
+   curl --fail --show-error http://localhost:8080/
+   curl --fail --show-error http://localhost:8080/healthz
+   curl --fail --show-error http://localhost:8080/version
+   ```
+
+3. Commit the change, push the branch, and open a pull request to `master`. In GitHub, check the **Hello World Workload** test in the PR's **Checks** tab. After review, merge the PR. The push to `master` starts the release automatically. A push that only changes documentation skips the app workflow.
+
+   ```bash
+   git add gke-hello-world/app/main.py
+   git commit -m "Update the hello-world response"
+   git push -u origin update-hello-world
+   gh pr create --repo "$REPO" --base master --head update-hello-world --fill
+   ```
+
+### Check what is running
+
+Wait for the rollout to finish and check the public endpoints. The commit SHA reported by `/version` should match the SHA shown in the successful workflow run. Before the first Python release, Google's seed image has its own response and routes.
+
+```bash
+HOST="${CLUSTER}.endpoints.${PROJECT_ID}.cloud.goog"
 curl --fail --show-error "https://$HOST/"
+curl --fail --show-error "https://$HOST/healthz"
 curl --fail --show-error "https://$HOST/version"
 ```
 
-The `/version` response is the Git commit SHA that built the deployed image. The `/healthz` route returns `ok`.
+With `kubectl` configured as shown above, inspect the image on the Deployment. Compare the digest with **Deployed image** in the workflow log.
+
+```bash
+kubectl -n default rollout status deployment/hello-world --timeout=180s
+kubectl -n default get deployment hello-world \
+  -o 'jsonpath={.spec.template.spec.containers[?(@.name=="hello-world")].image}{"\n"}'
+```
+
+### How the pipelines work and how to create one
+
+**CI** checks a proposed change. Here, the `test` job starts the Python server and checks its HTTP responses on a GitHub-hosted runner. A pull request can run this job without Google Cloud credentials. **CD** publishes and deploys a tested version. On `master`, the `deploy` job waits for `test`, builds the image with the commit SHA as `APP_VERSION`, authenticates with WIF, and pushes to Artifact Registry. It then sets `default/hello-world` to the published image digest and waits for the Pods to be ready. A digest identifies the exact image contents even if tags are moved. If the rollout fails, the workflow attempts to restore the previous image and marks the run failed.
+
+The infrastructure workflow runs on demand. It authenticates to Google Cloud, initializes the shared state, validates Terraform, and runs the selected operation. The `ignore_changes` rule in [`k8s.tf`](gke-hello-world/k8s.tf) preserves the running image on subsequent Terraform updates. If Terraform recreates the Deployment, it uses the seed image again until the app pipeline runs. Both deployment paths use the same concurrency group to prevent simultaneous updates. GitHub can replace a pending run with a newer one, so check **Actions** for the run that actually deployed. [GitHub concurrency behavior](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+
+To create a workflow, make a `.yml` file under `.github/workflows/` in your Git checkout or use **Actions → New workflow → Set up a workflow yourself** in GitHub. Use a new branch to review changes. A workflow needs a trigger (`on`), a runner (`runs-on`), and one or more jobs with `steps`. Each step can use an existing action with `uses` or execute a shell command with `run`. The example below adds a manual, read-only check you can use to learn the structure. This repository already contains the complete infrastructure and workload workflows. [GitHub workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)
+
+```yaml
+name: Check app syntax
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m py_compile gke-hello-world/app/main.py
+```
+
+Save the example as `.github/workflows/check-app.yml` if you want to try it. Commit it, merge it into the default branch, and select **Actions → Check app syntax → Run workflow**. For a real release, use the existing two-job pattern. Keep testing separate from publishing, grant `id-token: write` to the deploy job, restrict the release branch in both GitHub and WIF, and check the rollout. The existing workflows and WIF rules use `master`.
+
+Keep a single repository while the same team reviews both the infrastructure and this one app. A separate app repository can make sense if another team needs its own access controls or release schedule. In that setup, give the app repository its own WIF trust and deployment identity, scope registry writes to the app repository in Artifact Registry, and grant the identity access to update only the intended Kubernetes Deployment. Terraform state access stays with the infrastructure identity. If you separate staging and production, give each environment its own target, state, and release approvals.
 
 ## 7. Recover from a failed run
 
 After a failed apply, run **plan** again with the same backend and repository variables. Terraform records resources it successfully creates before an error, so the new plan can show a smaller set of changes. Review it before another apply.
+
+### A workload release did not start or failed
+
+| Symptom | What to check |
+| --- | --- |
+| **Run workflow** is missing | Enable Actions and check that the YAML file, including `workflow_dispatch`, is committed on the default branch. |
+| No app release after a push | Check the branch and path filters. A feature branch push needs an open pull request for CI. A release needs a matching change on `master` or a manual run. |
+| Smoke test fails after changing a response | The `/version` assertion in `hello-world.yml` expects exactly the bare SHA. If you add a `Version: ` prefix in `main.py`, update the expected string in the same pull request. The deploy job is skipped when the test fails. |
+| Artifact Registry push fails | Check the project, region, repository name, and the deployment identity's Artifact Registry access. Run infrastructure apply first if the repository is missing. |
+| GKE credentials, connection, or `kubectl` fails | Check the cluster name and zone, the runner's network access to the GKE control plane, and the deployment identity's Kubernetes permissions. |
+| Rollout times out or Pods show `ImagePullBackOff` | Inspect the Pod events for image pull permissions, confirm the digest exists in Artifact Registry, and check readiness and application logs. The runner publishes the image, while the node service account pulls it. |
+| Rollout succeeds but the public endpoint fails | Compare DNS with the Terraform output, check the managed certificate, and check the load balancer backend health. The Kubernetes rollout does not verify public TLS or load balancer routing. |
+
+In **Actions**, open the failed run and look for the first red step. Use these Cloud Shell commands with the Kubernetes context for your demo cluster to inspect a release.
+
+```bash
+kubectl -n default get pods -l app=hello-world
+kubectl -n default describe pods -l app=hello-world
+kubectl -n default logs -l app=hello-world --all-containers=true --tail=50
+kubectl -n default rollout history deployment/hello-world
+gcloud compute backend-services get-health "${NAME}-lb-backend" \
+  --global --project="$PROJECT_ID"
+```
+
+After fixing a bad release, open a pull request with the fix or revert the app change and let the merge run the pipeline again. Re-run the original workflow only when you want to retry the original commit, such as after fixing temporary credentials or infrastructure access.
 
 ### WIF rejects the GitHub token
 
