@@ -15,9 +15,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             body = f"Hello from GKE!\nVersion: {VERSION}\nServed by pod: {socket.gethostname()}\n"
         elif path == "/healthz":
-            body = "ok\n"
+            body = "health is ok\n"
         elif path == "/version":
-            body = f"{VERSION}\n"
+            body = f"Version: {VERSION}\n"
         else:
             status = 404
             body = "Not found\n"
