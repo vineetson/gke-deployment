@@ -1,0 +1,8 @@
+gcp_project_id = "q-gcp-01004-nrg-ccai-aa-25-12"
+region         = "us-central1"
+zone           = "us-central1-a"
+env_name       = "dev"
+name           = "gke-hello"
+
+# Optional: use your own image built from ./app instead of the public sample
+# app_image = "us-central1-docker.pkg.dev/<project>/gke-hello-repo/hello-world:v1"
