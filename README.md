@@ -1,17 +1,94 @@
 # Deploy GKE with Terraform and GitHub Actions
 
-This walkthrough starts with a Google Cloud project and a copy of this repository. It deploys a zonal GKE cluster, a private node pool, a VPC with Cloud NAT, Artifact Registry, a sample Kubernetes workload, and a public HTTPS load balancer. Cloud Endpoints provides the DNS name. GitHub Actions uses Workload Identity Federation (WIF) to obtain short-lived Google Cloud credentials, and Terraform stores its state in a private Cloud Storage bucket.
+This project solves two problems for a small service on Kubernetes. It makes the cloud infrastructure reproducible from Git, and it gives app changes a repeatable path from pull request to a public HTTPS endpoint. Developers can verify a proposed change in CI, publish an exact container image, and check the running revision. Operators can review infrastructure changes in Terraform and remove the demo when they finish.
 
-```text
-Browser → HTTPS load balancer → zonal network endpoint group (NEG) → GKE Pods
+## Architecture
+
+### How a release reaches GKE
+
+```mermaid
+flowchart LR
+    Git["GitHub repository<br/>Python, Terraform, workflows"]
+    CI["Workload CI/CD<br/>Test, build, publish, deploy"]
+    TF["Infrastructure workflow<br/>Plan, apply, destroy"]
+    WIF["Workload Identity Federation<br/>Short-lived Google Cloud access"]
+    State[("Private Cloud Storage<br/>Terraform state and locking")]
+    Registry[("Artifact Registry<br/>Versioned container images")]
+    GKE["GKE Deployment<br/>hello-world"]
+
+    Git --> CI
+    Git --> TF
+    TF -. "authenticates through" .-> WIF
+    CI -. "authenticates through" .-> WIF
+    TF -->|reads and writes| State
+    TF -->|creates the cluster and Deployment| GKE
+    CI -->|publishes the image| Registry
+    CI -->|sets the image digest| GKE
+    GKE -->|nodes pull the image| Registry
+
+    classDef automation fill:#DBEAFE,stroke:#2563EB,color:#172554;
+    classDef identity fill:#F3E8FF,stroke:#9333EA,color:#3B0764;
+    classDef storage fill:#FEF3C7,stroke:#B45309,color:#451A03;
+    classDef workload fill:#DCFCE7,stroke:#15803D,color:#14532D;
+    class Git,CI,TF automation;
+    class WIF identity;
+    class State,Registry storage;
+    class GKE workload;
 ```
+
+### How a browser request reaches a Pod
+
+```mermaid
+flowchart LR
+    Browser["Browser"]
+    DNS["Cloud Endpoints DNS"]
+    Edge["Static IP · port 443<br/>HTTPS proxy and managed TLS"]
+    Backend["URL map and backend service<br/>HTTP health checks"]
+
+    subgraph Cluster["GKE in a dedicated VPC"]
+        direction TB
+        Svc["Kubernetes Service<br/>NEG annotation"]
+        NEG["Zonal network endpoint group<br/>Pod IPs and ports"]
+        Pods["Python Pods<br/>Private nodes · port 8080"]
+        NAT["Cloud NAT<br/>Outbound access"]
+        Svc -. "registers endpoints through GKE" .-> NEG
+        NEG -->|HTTP| Pods
+        Pods -. "outbound traffic" .-> NAT
+    end
+
+    Browser -. "resolves hostname" .-> DNS
+    DNS -. "points at the static IP" .-> Edge
+    Browser -->|HTTPS| Edge
+    Edge --> Backend
+    Backend -->|sends traffic to healthy endpoints| NEG
+
+    classDef edge fill:#DBEAFE,stroke:#2563EB,color:#172554;
+    classDef network fill:#F3E8FF,stroke:#9333EA,color:#3B0764;
+    classDef workload fill:#DCFCE7,stroke:#15803D,color:#14532D;
+    class Browser,DNS,Edge,Backend edge;
+    class Svc,NEG,NAT network;
+    class Pods workload;
+```
+
+### Why these components are here
+
+| Component | Problem it solves in this project |
+| --- | --- |
+| **Terraform and Cloud Storage** | Terraform declares the infrastructure and shows proposed changes before apply. The private GCS backend shares state between ephemeral runners and locks it during state-changing operations. Object versions provide recovery points. |
+| **GitHub Actions and WIF** | GitHub runs the app tests and releases from version-controlled workflows. WIF lets the authorized repository and branch impersonate a deployment service account using short-lived credentials. |
+| **Artifact Registry** | Stores the built images near the cluster. Deploying a digest pins the exact tested image, and the dedicated node account can pull images from the registry. |
+| **GKE and the node pool** | GKE runs and reconciles Kubernetes workloads. The node pool supplies the compute capacity, and the Deployment controls replicas, readiness, and rolling updates. This demo uses a single zone, so it is suitable for learning the release flow. |
+| **VPC, subnet, and Cloud NAT** | The subnet provides address ranges for nodes, Pods, and Services. The nodes use private IPs, and Cloud NAT provides outbound access for image pulls. |
+| **Kubernetes Service and zonal NEG** | The Service selects the app's Pods. Its annotation asks GKE to register their IPs and ports in the NEG, which lets the Google Cloud load balancer send traffic directly to healthy Pods. |
+| **External HTTPS load balancer** | Provides a stable IP and terminates TLS. The URL map selects the backend, and HTTP health checks determine which Pod endpoints receive traffic. A firewall rule permits the Google load balancer and health-check source ranges to reach the app port. |
+| **Cloud Endpoints DNS and Google-managed TLS** | Cloud Endpoints publishes a Google-provided hostname for the static IP. The managed certificate secures that hostname and handles renewal. This stack uses Endpoints for DNS and serves requests through the load balancer. |
 
 **Deployment order**
 
 1. [Bootstrap Google Cloud](#3-bootstrap-google-cloud) and [set the GitHub variables](#4-set-github-repository-variables).
 2. [Plan and apply the infrastructure](#5-plan-review-and-apply). The first apply also creates the `hello-world` Deployment with Google's sample image.
 3. [Release the Python app](#release-the-python-app). Its pipeline builds and deploys your image to the existing Deployment.
-4. [Verify the release](#check-what-is-running) and [tear down the demo](#8-tear-down-the-demo) when you finish.
+4. [Verify the release](#check-what-is-running) and [tear down the demo](#8-tear-down-the-demo) when you finish. Use the [post-destroy cleanup](#remove-the-cloud-shell-bootstrap) to retire the separately created Google Cloud resources.
 
 ### Where to make changes
 
@@ -498,4 +575,107 @@ Keep the state bucket, WIF configuration, project APIs, and repository variables
 gh workflow run terraform.yml --repo "$REPO" --ref "$BRANCH" -f action=destroy
 ```
 
-The bootstrap resources, including the state bucket, WIF pool and provider, IAM grants, and service accounts, are managed separately. The application Terraform leaves enabled APIs running. After verifying teardown, review these bootstrap resources and retained state versions before deciding what to remove.
+Open the workflow run and wait for **Terraform Destroy** to succeed. Confirm the summary shows zero added or changed and reports the expected number of destroyed resources. The GKE cluster, workload, registry and its images, VPC, NAT, load balancer, and static IP belong to this Terraform stack. The Cloud Endpoints service may be retained in a deleted state for 30 days. [Cloud Endpoints service lifecycle](https://docs.cloud.google.com/service-infrastructure/docs/manage-services)
+
+### Remove the Cloud Shell bootstrap
+
+Complete this section only after the destroy succeeds and you no longer need the state history or the GitHub deployment identity. Run it with your Cloud Shell administrator account. These commands operate on Google Cloud resources. Repository files, GitHub variables, and workflow history stay available on GitHub.
+
+Set the exact values used at bootstrap. If you chose a custom bucket name, substitute that name. Review the bucket contents and the pool's providers before deleting either. The bucket and pool must be dedicated to this demo. For a shared bucket or pool, remove only the demo's objects under `gke-hello-world/state/` or the demo's provider and bindings.
+
+```bash
+PROJECT_ID="YOUR_GCP_PROJECT_ID"
+STATE_BUCKET="${PROJECT_ID}-terraform-state"
+POOL_ID="github-pool"
+PROVIDER_ID="github-provider"
+DEPLOY_SA="github-actions-terraform@${PROJECT_ID}.iam.gserviceaccount.com"
+NODE_SA="gke-hello-nodes@${PROJECT_ID}.iam.gserviceaccount.com"
+
+gcloud projects describe "$PROJECT_ID" --format='value(projectId,projectNumber)'
+gcloud storage buckets describe "gs://$STATE_BUCKET" --project="$PROJECT_ID"
+gcloud storage ls --all-versions --recursive "gs://$STATE_BUCKET/"
+gcloud iam workload-identity-pools providers list \
+  --project="$PROJECT_ID" --location=global --workload-identity-pool="$POOL_ID"
+```
+
+**Delete the state bucket.** This removes the current state, the older object versions, and the bucket. If you want newly deleted state to be permanently removed and have confirmed you need no recovery copy, clear the bucket's soft-delete policy first with `gcloud storage buckets update "gs://$STATE_BUCKET" --clear-soft-delete --project="$PROJECT_ID"`. Allow the policy update to propagate before deleting. Existing soft-deleted objects remain until their previous retention period ends. [Storage deletion command](https://docs.cloud.google.com/sdk/gcloud/reference/storage/rm) · [Soft-delete behavior](https://docs.cloud.google.com/storage/docs/disable-soft-delete)
+
+```bash
+gcloud storage rm --recursive "gs://$STATE_BUCKET/" --project="$PROJECT_ID"
+```
+
+**Retire federation.** Delete the demo provider and then the dedicated pool. If you intend to redeploy using the same names soon, Google Cloud supports restoring deleted pools and providers during their retention window. [Manage WIF pools and providers](https://docs.cloud.google.com/iam/docs/manage-workload-identity-pools-providers)
+
+```bash
+gcloud iam workload-identity-pools providers delete "$PROVIDER_ID" \
+  --project="$PROJECT_ID" --location=global --workload-identity-pool="$POOL_ID"
+
+gcloud iam workload-identity-pools delete "$POOL_ID" \
+  --project="$PROJECT_ID" --location=global
+```
+
+**Remove IAM grants and delete the two dedicated service accounts.** Check `jq --version` first. The script uses `jq` to find unconditional project-level grants for these two exact identities, including a project-level Service Account User grant if you added it during setup. It leaves other identities' grants in place. If you separately granted the runner `roles/iam.serviceAccountUser` on the Compute Engine default account, remove that binding using the optional command first. Leave the default account itself in place. [Manage access to service accounts](https://docs.cloud.google.com/iam/docs/manage-access-service-accounts)
+
+```bash
+# Run only if you added the scoped grant on the default account during setup.
+PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
+DEFAULT_NODE_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+gcloud iam service-accounts remove-iam-policy-binding "$DEFAULT_NODE_SA" \
+  --project="$PROJECT_ID" --member="serviceAccount:$DEPLOY_SA" \
+  --role="roles/iam.serviceAccountUser" --condition=None
+```
+
+```bash
+(
+  set -e
+  policy="$(gcloud projects get-iam-policy "$PROJECT_ID" --format=json)"
+  for account in "$DEPLOY_SA" "$NODE_SA"; do
+    roles="$(jq -r --arg member "serviceAccount:$account" \
+      '.bindings[] | select(.condition == null and (.members | index($member))) | .role' \
+      <<< "$policy")"
+    while IFS= read -r role; do
+      if [[ -n "$role" ]]; then
+        gcloud projects remove-iam-policy-binding "$PROJECT_ID" \
+          --member="serviceAccount:$account" --role="$role" \
+          --condition=None --format=none
+      fi
+    done <<< "$roles"
+  done
+
+  gcloud iam service-accounts delete "$DEPLOY_SA" --project="$PROJECT_ID"
+  gcloud iam service-accounts delete "$NODE_SA" --project="$PROJECT_ID"
+)
+```
+
+Deleting the dedicated accounts also removes the account-level access with them. For a bootstrap account you are keeping, inspect its IAM policy and remove only this demo's impersonation and attachment grants. If you added `roles/container.defaultNodeServiceAccount` to the Compute Engine default account solely for this demo, remove it only after checking whether other GKE node pools use that account.
+
+**Review enabled APIs.** Terraform leaves the APIs enabled with `disable_on_destroy = false`. API enablement is project-wide and can be shared with other workloads. Leave shared APIs enabled. If you enabled an API solely for this demo, you can disable it individually after checking for other usage. Disabling an API does not delete its stored resources. [Service Usage guidance](https://docs.cloud.google.com/service-usage/docs/enable-disable)
+
+```bash
+gcloud services list --enabled --project="$PROJECT_ID"
+# Example only if Policy Troubleshooter was enabled solely for this demo.
+gcloud services disable policytroubleshooter.googleapis.com --project="$PROJECT_ID"
+```
+
+### Verify cleanup and check billing
+
+After the destroy and bootstrap cleanup, look for the demo's bucket, accounts, and pool in these lists. If the bucket is no longer listed, Cloud Storage may still retain previously soft-deleted data until its retention period ends. Google Cloud Billing **Reports** can show the project's charges by service, including usage before deletion. [Cloud Storage pricing](https://cloud.google.com/storage/pricing)
+
+```bash
+gcloud storage buckets list --project="$PROJECT_ID" --filter="name=$STATE_BUCKET"
+gcloud iam service-accounts list --project="$PROJECT_ID" \
+  --filter="email=$DEPLOY_SA OR email=$NODE_SA"
+gcloud iam workload-identity-pools list \
+  --project="$PROJECT_ID" --location=global --filter="name~'/$POOL_ID$'"
+```
+
+### Optional: shut down an entire disposable project
+
+Use this option only for a project created exclusively for the demo after checking every resource in it. It affects all workloads, data, and identities in that project. For a shared project, use the targeted cleanup above. Google Cloud recommends unlinking billing before shutdown and provides a limited project recovery window. [Delete and restore projects](https://docs.cloud.google.com/resource-manager/docs/delete-restore-projects)
+
+```bash
+DEMO_PROJECT_ID="YOUR_DEDICATED_DEMO_PROJECT_ID"
+gcloud projects describe "$DEMO_PROJECT_ID"
+gcloud billing projects unlink "$DEMO_PROJECT_ID"
+gcloud projects delete "$DEMO_PROJECT_ID"
+```
