@@ -22,11 +22,13 @@ provider "google" {
   region  = var.region
 }
 
-data "google_client_config" "default" {}
-
-# Talks to the GKE cluster created in gke.tf (token-based auth, no gcloud plugin needed)
 provider "kubernetes" {
   host                   = "https://${google_container_cluster.primary.endpoint}"
-  token                  = data.google_client_config.default.access_token
   cluster_ca_certificate = base64decode(google_container_cluster.primary.master_auth[0].cluster_ca_certificate)
+
+  exec {
+    api_version = "client.authentication.k8s.io/v1beta1"
+    command     = "gke-gcloud-auth-plugin"
+    args        = ["--use_application_default_credentials"]
+  }
 }
