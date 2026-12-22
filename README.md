@@ -1,8 +1,20 @@
 # Deploy GKE with Terraform and GitHub Actions
 
-This project solves two problems for a small service on Kubernetes. It makes the cloud infrastructure reproducible from Git, and it gives app changes a repeatable path from pull request to a public HTTPS endpoint. Developers can verify a proposed change in CI, publish an exact container image, and check the running revision. Operators can review infrastructure changes in Terraform and remove the demo when they finish.
+This repository takes a small Python HTTP service from Git to a public HTTPS endpoint on Google Kubernetes Engine (GKE). Use it to learn how to provision a cluster, ship a container to it, verify which commit is serving traffic, and tear down the environment afterward.
 
 ## Architecture
+
+### The problem this design solves
+
+Imagine you have `main.py` running on your laptop. To let someone use it, you need an environment that can run it continuously, a repeatable way to put a new version there, and an address that keeps working as instances are replaced. A second developer should be able to reproduce the deployment from the repository. They should also be able to answer three questions after a release.
+
+| Question | How this repository answers it |
+| --- | --- |
+| **What infrastructure exists, and what will change?** | Terraform declares the resources in version-controlled files. The infrastructure workflow shows the proposed changes, and a private Cloud Storage bucket holds shared state across runs. |
+| **Which app version is running, and how did it get there?** | GitHub Actions checks the app, builds a container from the commit, and publishes it to Artifact Registry. The release job deploys the exact image digest and waits for the rollout. The Python app's `/version` response identifies the commit. |
+| **How does a user reach the app while Pods are replaced?** | A DNS name resolves to the load balancer's static IP. The load balancer presents the managed TLS certificate and sends requests to healthy Pod endpoints maintained by GKE. |
+
+The first infrastructure apply brings up a working stack with Google's sample container. The app pipeline then replaces that container image with the Python app in this repository. That order gives you a way to verify the infrastructure before diagnosing an app build or release.
 
 ### How a release reaches GKE
 
@@ -35,6 +47,13 @@ flowchart LR
     class State,Registry storage;
     class GKE workload;
 ```
+
+1. **Create the deployment target.** A Cloud Shell administrator creates the state bucket, the GitHub deployment service account, the node service account, and the Workload Identity Federation (WIF) provider. From GitHub, run the Terraform workflow with `plan`, review the changes, then run `apply`. Terraform creates the network, GKE cluster, node pool, registry, Kubernetes resources, and load balancer. [Bootstrap commands](#3-bootstrap-google-cloud) · [First infrastructure run](#5-plan-review-and-apply)
+2. **Test the app change.** A pull request that changes the app runs the Python smoke test on a GitHub runner. The test starts the server and checks its greeting, health endpoint, and version response. A failure stops the deployment job from running. [Workload workflow](.github/workflows/hello-world.yml)
+3. **Publish and roll out.** An app change merged into `master`, or a manual workload run on `master`, builds the Docker image. WIF exchanges the authorized workflow's GitHub identity for short-lived Google Cloud credentials. The workflow pushes the image to Artifact Registry, reads its digest, and patches the `hello-world` container in `default/hello-world`. GKE nodes pull that digest using the node service account. [Dockerfile](gke-hello-world/app/Dockerfile) · [Release instructions](#release-the-python-app)
+4. **Verify the release.** GitHub Actions waits for Kubernetes to report a successful rollout. If that wait fails, the job attempts to restore the previous image and reports a failure. Compare the public `/version` response with the workflow's commit SHA to verify traffic reaches the intended release. [Verification commands](#check-what-is-running)
+
+Terraform owns the workload definition, including replica count, port, probes, and Service. The app pipeline owns the container image on an existing Deployment. The `ignore_changes` rule keeps a later Terraform apply from reverting the release. If infrastructure is rebuilt, the new Deployment starts with the seed image, and you run the app pipeline again. [Terraform workload definition](gke-hello-world/k8s.tf)
 
 ### How a browser request reaches a Pod
 
@@ -70,25 +89,32 @@ flowchart LR
     class Pods workload;
 ```
 
-### Why these components are here
+1. **Resolve the name and connect.** Cloud Endpoints publishes the demo hostname pointing to the load balancer's static IP. The browser connects on TCP `443`, where the HTTPS proxy presents the managed certificate and terminates TLS.
+2. **Find a healthy backend.** The URL map sends the request to the backend service. The backend checks `/` on port `8080` using HTTP. The firewall allows the relevant Google load balancer and health-check traffic to reach that port. [Load balancer module](gke-lb/lb.tf) · [Health-check settings](gke-hello-world/lb.tf)
+3. **Forward to a Pod.** A network endpoint group, or NEG, is a list of backend IP addresses and ports. The `ClusterIP` Service selects `app=hello-world` Pods and its annotation tells GKE to keep the zonal NEG in sync. The load balancer forwards to a healthy Pod IP from that NEG. As Pods come and go, GKE updates the endpoints while the browser keeps using the same hostname. [Kubernetes Service](gke-hello-world/k8s.tf)
+4. **Keep node egress separate.** The node pool has private IPs. Cloud NAT lets the nodes make outbound connections, for example to a container registry. Incoming web requests follow the load balancer and NEG path shown above. [VPC and NAT configuration](gke-hello-world/network.tf)
 
-| Component | Problem it solves in this project |
+### Design choices and their limits
+
+| Design choice | Why it fits this project |
 | --- | --- |
-| **Terraform and Cloud Storage** | Terraform declares the infrastructure and shows proposed changes before apply. The private GCS backend shares state between ephemeral runners and locks it during state-changing operations. Object versions provide recovery points. |
-| **GitHub Actions and WIF** | GitHub runs the app tests and releases from version-controlled workflows. WIF lets the authorized repository and branch impersonate a deployment service account using short-lived credentials. |
-| **Artifact Registry** | Stores the built images near the cluster. Deploying a digest pins the exact tested image, and the dedicated node account can pull images from the registry. |
-| **GKE and the node pool** | GKE runs and reconciles Kubernetes workloads. The node pool supplies the compute capacity, and the Deployment controls replicas, readiness, and rolling updates. This demo uses a single zone, so it is suitable for learning the release flow. |
-| **VPC, subnet, and Cloud NAT** | The subnet provides address ranges for nodes, Pods, and Services. The nodes use private IPs, and Cloud NAT provides outbound access for image pulls. |
-| **Kubernetes Service and zonal NEG** | The Service selects the app's Pods. Its annotation asks GKE to register their IPs and ports in the NEG, which lets the Google Cloud load balancer send traffic directly to healthy Pods. |
-| **External HTTPS load balancer** | Provides a stable IP and terminates TLS. The URL map selects the backend, and HTTP health checks determine which Pod endpoints receive traffic. A firewall rule permits the Google load balancer and health-check source ranges to reach the app port. |
-| **Cloud Endpoints DNS and Google-managed TLS** | Cloud Endpoints publishes a Google-provided hostname for the static IP. The managed certificate secures that hostname and handles renewal. This stack uses Endpoints for DNS and serves requests through the load balancer. |
+| **Terraform with a GCS backend** | GitHub runners are temporary. Shared remote state lets each run identify the resources that belong to this deployment. GCS locking coordinates access to that state, and bucket versioning provides recovery points. Cloud Shell creates the bucket first because Terraform needs it before `init`. |
+| **Two GitHub Actions workflows in one repository** | Infrastructure changes need a deliberate plan and approval. App changes need a quick path through tests and rollout. Separate workflows give each change its own trigger while letting one team review both in Git. |
+| **WIF and separate runner and node identities** | A workflow can obtain short-lived access when it runs. A node only needs the narrower runtime permissions to run workloads and pull images. The two workflows currently share one deployment service account, so the app release identity has the same Google Cloud permissions as infrastructure CI. |
+| **GKE Standard with one zonal node pool** | This is a Kubernetes learning environment. You can see how rollouts, probes, nodes, and load-balancer backends work together and manage the node pool in Terraform. The cluster and NEG are zonal, so a zone outage can take the demo offline. |
+| **Regional Artifact Registry and image digests** | The registry gives GitHub Actions and the GKE nodes a Google IAM-controlled place to publish and pull images. The digest lets you trace a release to an exact image even if a tag is reused. |
+| **A VPC-native cluster with private nodes** | Dedicated subnet ranges make Pod IPs usable as load-balancer endpoints. Private nodes use NAT for outbound traffic. The demo exposes the authenticated GKE control plane so GitHub-hosted runners can reach it. The public application endpoint is separate from the control plane. |
+| **Cloud Endpoints hostname and managed TLS** | The demo needs a stable, verifiable HTTPS address without buying a domain or rotating certificates manually. Cloud Endpoints supplies the DNS name, and the Google-managed certificate serves that name once provisioning succeeds. |
 
-**Deployment order**
+### Implementation checklist
 
-1. [Bootstrap Google Cloud](#3-bootstrap-google-cloud) and [set the GitHub variables](#4-set-github-repository-variables).
-2. [Plan and apply the infrastructure](#5-plan-review-and-apply). The first apply also creates the `hello-world` Deployment with Google's sample image.
-3. [Release the Python app](#release-the-python-app). Its pipeline builds and deploys your image to the existing Deployment.
-4. [Verify the release](#check-what-is-running) and [tear down the demo](#8-tear-down-the-demo) when you finish. Use the [post-destroy cleanup](#remove-the-cloud-shell-bootstrap) to retire the separately created Google Cloud resources.
+| Step | What to do | Ready to continue when |
+| --- | --- | --- |
+| 1. Choose a target | Check the [prerequisites](#1-prerequisites) and [set your project and repository values](#2-choose-your-project-and-github-repository). | The GitHub repository has the workflows on its default branch and you have a billed GCP project and a valid zone. |
+| 2. Bootstrap access and state | [Run the Cloud Shell commands](#3-bootstrap-google-cloud) and [set the GitHub variables](#4-set-github-repository-variables). | The private bucket exists, the node identity exists, and WIF trusts the repository and branch you will deploy from. |
+| 3. Create infrastructure | Run [Terraform plan and apply](#5-plan-review-and-apply) in GitHub. | Apply succeeds and the logs show the cluster, registry, load balancer IP, and URL. The seed Deployment is running. |
+| 4. Release and test | [Deploy the Python image](#release-the-python-app), then [verify the public endpoint](#check-what-is-running). | The workload workflow succeeds, the managed certificate is `ACTIVE`, and HTTPS `/version` reports the release commit. |
+| 5. Retire the environment | Run [Terraform destroy](#8-tear-down-the-demo), then use the [post-destroy cleanup](#remove-the-cloud-shell-bootstrap) if you are done with the demo. | Terraform reports that the stack was destroyed, and you have decided which separately created setup resources to keep or remove. |
 
 ### Where to make changes
 
@@ -101,8 +127,6 @@ flowchart LR
 | HTTPS load balancer, Cloud Endpoints, or managed TLS | [`gke-lb/`](gke-lb/) |
 | Infrastructure CI/CD or remote state | [`terraform.yml`](.github/workflows/terraform.yml) and [`backend.tf`](gke-hello-world/backend.tf) |
 | App CI/CD | [`hello-world.yml`](.github/workflows/hello-world.yml) |
-
-Both workflows live alongside the source, so reviewers can see changes to the app, infrastructure, and release process in one place. Terraform owns the Deployment, Service, probes, and scaling settings. App CI/CD owns the running container image after the first release. The current cluster uses private nodes and a public, authenticated control-plane endpoint that GitHub-hosted runners can reach.
 
 ## 1. Prerequisites
 
